@@ -1,0 +1,429 @@
+diff --git a/python_modules/dagster/dagster/_core/execution/context/data_version_cache.py b/python_modules/dagster/dagster/_core/execution/context/data_version_cache.py
+--- a/python_modules/dagster/dagster/_core/execution/context/data_version_cache.py
++++ b/python_modules/dagster/dagster/_core/execution/context/data_version_cache.py
+@@ -56,6 +56,10 @@
+     def __init__(self, context: "StepExecutionContext"):
+         self._context = context
+         self.input_asset_version_info: dict[AssetKey, InputAssetVersionInfo | None] = {}
++        # Version info for inputs read as of a point in time, i.e. the upstream data that an input
++        # loaded from a previous run was computed from. Keyed separately from
++        # `input_asset_version_info`, which always holds the version that is current now.
++        self.input_asset_version_info_as_of: dict[AssetKey, InputAssetVersionInfo | None] = {}
+         self.is_external_input_asset_version_info_loaded = False
+         self.values: dict[AssetKey, DataVersion] = {}
+ 
+@@ -93,50 +97,112 @@
+         self.is_external_input_asset_version_info_loaded = True
+ 
+     def _fetch_input_asset_version_info(self, asset_keys: Sequence[AssetKey]) -> None:
+-        from dagster._core.definitions.data_version import extract_data_version_from_entry
+-
+         asset_records_by_key = self._fetch_asset_records(asset_keys)
+         for key in asset_keys:
+             asset_record = asset_records_by_key.get(key)
+             event = self._get_input_asset_event(key, asset_record)
+-            if event is None:
+-                self.input_asset_version_info[key] = None
++            self.input_asset_version_info[key] = (
++                None if event is None else self._build_input_asset_version_info(key, event)
++            )
++
++    def _build_input_asset_version_info(
++        self, key: AssetKey, event: "EventLogRecord"
++    ) -> InputAssetVersionInfo:
++        from dagster._core.definitions.data_version import extract_data_version_from_entry
++
++        # Input name will be none if this is an internal dep
++        input_name = self._context.job_def.asset_layer.get_node_input_name(
++            self._context.node_handle, key
++        )
++        # Exclude AllPartitionMapping for now to avoid huge queries
++        if input_name and self._context.has_asset_partitions_for_input(input_name):
++            subset = self._context.asset_partitions_subset_for_input(
++                input_name, require_valid_partitions=False
++            )
++            input_keys = list(subset.get_partition_keys())
++
++            # This check represents a temporary constraint that prevents huge query results for upstream
++            # partition data versions from timing out runs. If a partitioned dependency (a) uses an
++            # AllPartitionMapping; and (b) has greater than or equal to
++            # SKIP_PARTITION_DATA_VERSION_DEPENDENCY_THRESHOLD dependency partitions, then we
++            # process it as a non-partitioned dependency (note that this was the behavior for
++            # all partition dependencies prior to 2023-08).  This means that stale status
++            # results cannot be accurately computed for the dependency, and there is thus
++            # corresponding logic in the CachingStaleStatusResolver to account for this. This
++            # constraint should be removed when we have thoroughly examined the performance of
++            # the data version retrieval query and can guarantee decent performance.
++            if len(input_keys) < SKIP_PARTITION_DATA_VERSION_DEPENDENCY_THRESHOLD:
++                data_version = self._get_partitions_data_version_from_keys(key, input_keys)
+             else:
+-                storage_id = event.storage_id
+-                # Input name will be none if this is an internal dep
+-                input_name = self._context.job_def.asset_layer.get_node_input_name(
+-                    self._context.node_handle, key
+-                )
+-                # Exclude AllPartitionMapping for now to avoid huge queries
+-                if input_name and self._context.has_asset_partitions_for_input(input_name):
+-                    subset = self._context.asset_partitions_subset_for_input(
+-                        input_name, require_valid_partitions=False
+-                    )
+-                    input_keys = list(subset.get_partition_keys())
+-
+-                    # This check represents a temporary constraint that prevents huge query results for upstream
+-                    # partition data versions from timing out runs. If a partitioned dependency (a) uses an
+-                    # AllPartitionMapping; and (b) has greater than or equal to
+-                    # SKIP_PARTITION_DATA_VERSION_DEPENDENCY_THRESHOLD dependency partitions, then we
+-                    # process it as a non-partitioned dependency (note that this was the behavior for
+-                    # all partition dependencies prior to 2023-08).  This means that stale status
+-                    # results cannot be accurately computed for the dependency, and there is thus
+-                    # corresponding logic in the CachingStaleStatusResolver to account for this. This
+-                    # constraint should be removed when we have thoroughly examined the performance of
+-                    # the data version retrieval query and can guarantee decent performance.
+-                    if len(input_keys) < SKIP_PARTITION_DATA_VERSION_DEPENDENCY_THRESHOLD:
+-                        data_version = self._get_partitions_data_version_from_keys(key, input_keys)
+-                    else:
+-                        data_version = extract_data_version_from_entry(event.event_log_entry)
+-                else:
+-                    data_version = extract_data_version_from_entry(event.event_log_entry)
+-                self.input_asset_version_info[key] = InputAssetVersionInfo(
+-                    storage_id,
+-                    check.not_none(event.event_log_entry.dagster_event).event_type,
+-                    data_version,
+-                    event.run_id,
+-                    event.timestamp,
+-                )
++                data_version = extract_data_version_from_entry(event.event_log_entry)
++        else:
++            data_version = extract_data_version_from_entry(event.event_log_entry)
++
++        return InputAssetVersionInfo(
++            event.storage_id,
++            check.not_none(event.event_log_entry.dagster_event).event_type,
++            data_version,
++            event.run_id,
++            event.timestamp,
++        )
++
++    def get_input_asset_version_info_as_of(
++        self, key: AssetKey, before_timestamp: float
++    ) -> Optional["InputAssetVersionInfo"]:
++        """Fetch the version info for input asset `key` as of `before_timestamp`.
++
++        A step that loads an output produced by an earlier run (a re-execution reusing a step that
++        already succeeded) was computed from the upstream data that was current when that earlier
++        run executed, so its provenance has to record that upstream version rather than the one
++        that is current now.
++
++        Partitioned inputs are not reconstructed as of a point in time, because their version is a
++        hash over the versions of all their dependency partitions. They fall back to the latest
++        version info.
++        """
++        if key in self.input_asset_version_info_as_of:
++            return self.input_asset_version_info_as_of[key]
++
++        input_name = self._context.job_def.asset_layer.get_node_input_name(
++            self._context.node_handle, key
++        )
++        if input_name and self._context.has_asset_partitions_for_input(input_name):
++            self._fetch_input_asset_version_info([key])
++            return self.input_asset_version_info[key]
++
++        event = self._get_input_asset_event_before(key, before_timestamp)
++        version_info = None if event is None else self._build_input_asset_version_info(key, event)
++        self.input_asset_version_info_as_of[key] = version_info
++        return version_info
++
++    def _get_input_asset_event_before(
++        self, key: AssetKey, before_timestamp: float
++    ) -> Optional["EventLogRecord"]:
++        """The most recent materialization (or observation) of `key` recorded before the given
++        timestamp.
++        """
++        from dagster._core.event_api import EventRecordsFilter
++        from dagster._core.events import DagsterEventType
++
++        for event_type in (
++            DagsterEventType.ASSET_MATERIALIZATION,
++            DagsterEventType.ASSET_OBSERVATION,
++        ):
++            records = self._context.instance.get_event_records(
++                EventRecordsFilter(
++                    event_type=event_type,
++                    asset_key=key,
++                    before_timestamp=before_timestamp,
++                ),
++                limit=1,
++                ascending=False,
++            )
++            if records:
++                event = records[0]
++                self._check_input_asset_event(key, event)
++                return event
++
++        return None
+ 
+     def _fetch_asset_records(self, asset_keys: Sequence[AssetKey]) -> dict[AssetKey, "AssetRecord"]:
+         batch_size = int(os.getenv("GET_ASSET_RECORDS_FOR_DATA_VERSION_BATCH_SIZE", "100"))
+diff --git a/python_modules/dagster/dagster/_core/execution/context/system.py b/python_modules/dagster/dagster/_core/execution/context/system.py
+--- a/python_modules/dagster/dagster/_core/execution/context/system.py
++++ b/python_modules/dagster/dagster/_core/execution/context/system.py
+@@ -1007,6 +1007,17 @@
+     ) -> Optional["InputAssetVersionInfo"]:
+         return self._data_version_cache.maybe_fetch_and_get_input_asset_version_info(key)
+ 
++    def get_input_asset_version_info_as_of(
++        self, key: AssetKey, before_timestamp: float
++    ) -> Optional["InputAssetVersionInfo"]:
++        return self._data_version_cache.get_input_asset_version_info_as_of(key, before_timestamp)
++
++    def get_source_run_id(self, step_output_handle: StepOutputHandle) -> str | None:
++        """The id of the run that produced the given step output: this run, or an ancestor run when
++        the output is being loaded from a previous run.
++        """
++        return self._get_source_run_id(step_output_handle)
++
+     # "external" refers to records for inputs generated outside of this step
+     def fetch_external_input_asset_version_info(self) -> None:
+         return self._data_version_cache.fetch_external_input_asset_version_info()
+diff --git a/python_modules/dagster/dagster/_core/execution/plan/execute_step.py b/python_modules/dagster/dagster/_core/execution/plan/execute_step.py
+--- a/python_modules/dagster/dagster/_core/execution/plan/execute_step.py
++++ b/python_modules/dagster/dagster/_core/execution/plan/execute_step.py
+@@ -707,18 +707,69 @@
+     storage_id: int | None
+ 
+ 
++def _get_reused_output_source_timestamp(step_context: StepExecutionContext) -> float | None:
++    """The start time of the earliest ancestor run whose outputs this step loads.
++
++    When a re-execution reuses the output of a step that already succeeded, that output was
++    computed from the data that was current when the earlier run executed. This returns the point in
++    time to read upstream data versions from, or None if every input of this step is produced in
++    this run.
++    """
++    timestamps: list[float] = []
++    for step_input in step_context.step.step_inputs:
++        for handle in step_input.source.step_output_handle_dependencies:
++            source_run_id = step_context.get_source_run_id(handle)
++            if source_run_id is None or source_run_id == step_context.dagster_run.run_id:
++                continue
++            source_run = step_context.instance.get_run_record_by_id(source_run_id)
++            if source_run is None:
++                continue
++            start_time = source_run.start_time
++            if start_time is None:
++                start_time = source_run.create_timestamp.timestamp()
++            timestamps.append(start_time)
++
++    return min(timestamps) if timestamps else None
++
++
++def _step_loads_asset_directly(step_context: StepExecutionContext, asset_key: AssetKey) -> bool:
++    """Whether this step loads `asset_key` itself, in this run."""
++    asset_layer = step_context.job_def.asset_layer
++    for step_input in step_context.step.step_inputs:
++        input_asset_key = asset_layer.get_asset_key_for_node_input(
++            step_context.node_handle, step_input.name
++        )
++        if input_asset_key == asset_key:
++            return True
++    return False
++
++
+ def _get_input_provenance_data(
+     asset_key: AssetKey, step_context: StepExecutionContext
+ ) -> Mapping[AssetKey, _InputProvenanceData]:
+     input_provenance: dict[AssetKey, _InputProvenanceData] = {}
+     deps = step_context.job_def.asset_layer.get(asset_key).parent_keys
++
++    # If this step loads outputs produced by an earlier run, the value it writes was computed from
++    # the upstream data that was current back then. Record that upstream version rather than the
++    # version that is current at retry time, otherwise the materialization claims to be fresh while
++    # holding data derived from older inputs.
++    reused_source_timestamp = _get_reused_output_source_timestamp(step_context)
++
+     for key in deps:
+         # For deps external to this step, this will retrieve the cached record that was stored prior
+         # to step execution. For inputs internal to this step, it may trigger a query to retrieve
+         # the most recent materialization record (it will retrieve a cached record if it's already
+         # been asked for). For this to be correct, the output materializations for the step must be
+         # generated in topological order -- we assume this.
+-        version_info = step_context.maybe_fetch_and_get_input_asset_version_info(key)
++        record_upstream_version_at_reuse_time = reused_source_timestamp is not None and (
++            not _step_loads_asset_directly(step_context, key)
++        )
++        version_info = (
++            step_context.get_input_asset_version_info_as_of(key, reused_source_timestamp)
++            if record_upstream_version_at_reuse_time
++            else step_context.maybe_fetch_and_get_input_asset_version_info(key)
++        )
+ 
+         # This can only happen for source assets that have never been observed.
+         if version_info is None:
+diff --git a/python_modules/dagster/dagster_tests/execution_tests/versioning_tests/test_reexecution_data_provenance.py b/python_modules/dagster/dagster_tests/execution_tests/versioning_tests/test_reexecution_data_provenance.py
+new file mode 100644
+--- /dev/null
++++ b/python_modules/dagster/dagster_tests/execution_tests/versioning_tests/test_reexecution_data_provenance.py
+@@ -0,0 +1,163 @@
++"""Data provenance of materializations written by a re-execution from failure.
++
++A graph-backed asset reuses the outputs of ops that succeeded in the parent run, so its
++materialization must record the upstream data version those outputs were computed from,
++not the upstream version that is current when the retry starts.
++"""
++
++import dagster as dg
++from dagster._core.definitions.data_version import (
++    StaleStatus,
++    extract_data_provenance_from_entry,
++)
++from dagster._utils.test.data_versions import get_stale_status_resolver
++
++
++@dg.asset(config_schema={"value": int})
++def upstream(context):
++    value = context.op_config["value"]
++    return dg.Output(value, data_version=dg.DataVersion(str(value)))
++
++
++@dg.op
++def checkpoint(value):
++    return value
++
++
++@dg.op
++def finish(context, value):
++    if context.run.parent_run_id is None:
++        raise dg.Failure("fail after checkpoint")
++    return dg.Output(value, metadata={"seen_value": value})
++
++
++@dg.op
++def finish_twice(context, value):
++    run = context.run
++    if run.parent_run_id is None or run.parent_run_id == run.root_run_id:
++        raise dg.Failure("fail in the first two attempts")
++    return dg.Output(value, metadata={"seen_value": value})
++
++
++@dg.graph_asset
++def derived(upstream):
++    return finish(checkpoint(upstream))
++
++
++@dg.graph_asset
++def derived_twice(upstream):
++    return finish_twice(checkpoint(upstream))
++
++
++@dg.asset
++def single(context, upstream):
++    if context.run.parent_run_id is None:
++        raise dg.Failure("fail on the first attempt")
++    return dg.Output(upstream, metadata={"seen_value": upstream})
++
++
++def _job(asset_def):
++    return dg.Definitions(
++        assets=[upstream, asset_def],
++        resources={"io_manager": dg.fs_io_manager},
++        jobs=[
++            dg.define_asset_job(
++                "only_downstream",
++                selection=dg.AssetSelection.assets(asset_def),
++                executor_def=dg.in_process_executor,
++            )
++        ],
++    ).resolve_job_def("only_downstream")
++
++
++def derived_job():
++    return _job(derived)
++
++
++def derived_twice_job():
++    return _job(derived_twice)
++
++
++def single_job():
++    return _job(single)
++
++
++def _materialize_upstream(instance, value):
++    dg.materialize(
++        [upstream],
++        instance=instance,
++        resources={"io_manager": dg.fs_io_manager},
++        run_config={"ops": {"upstream": {"config": {"value": value}}}},
++    )
++
++
++def _retry(instance, job_fn, parent_run_id, raise_on_error=True):
++    return dg.execute_job(
++        dg.reconstructable(job_fn),
++        instance,
++        reexecution_options=dg.ReexecutionOptions.from_failure(parent_run_id, instance),
++        raise_on_error=raise_on_error,
++    )
++
++
++def _check(instance, asset_def, seen, version, status):
++    entry = instance.get_latest_materialization_event(asset_def.key)
++    assert entry.asset_materialization.metadata["seen_value"].value == seen
++    provenance = extract_data_provenance_from_entry(entry)
++    assert provenance.input_data_versions[upstream.key] == dg.DataVersion(version)
++    resolver = get_stale_status_resolver(instance, [upstream, asset_def])
++    assert resolver.get_status(asset_def.key) == status
++
++
++def test_retry_records_the_upstream_version_the_reused_step_consumed():
++    with dg.instance_for_test() as instance:
++        _materialize_upstream(instance, 1)
++        root = dg.execute_job(dg.reconstructable(derived_job), instance, raise_on_error=False)
++        assert not root.success
++        _materialize_upstream(instance, 2)
++
++        retried = _retry(instance, derived_job, root.run_id)
++
++        assert retried.success
++        rerun_steps = {event.step_key for event in retried.get_step_success_events()}
++        assert "derived.checkpoint" not in rerun_steps
++        _check(instance, derived, seen=1, version="1", status=StaleStatus.STALE)
++
++
++def test_retry_of_a_retry_keeps_the_version_from_the_first_attempt():
++    with dg.instance_for_test() as instance:
++        _materialize_upstream(instance, 1)
++        root = dg.execute_job(
++            dg.reconstructable(derived_twice_job), instance, raise_on_error=False
++        )
++        assert not root.success
++        _materialize_upstream(instance, 2)
++        first_retry = _retry(instance, derived_twice_job, root.run_id, raise_on_error=False)
++        assert not first_retry.success
++        _materialize_upstream(instance, 3)
++
++        second_retry = _retry(instance, derived_twice_job, first_retry.run_id)
++
++        assert second_retry.success
++        _check(instance, derived_twice, seen=1, version="1", status=StaleStatus.STALE)
++
++
++def test_retry_without_upstream_change_stays_fresh():
++    with dg.instance_for_test() as instance:
++        _materialize_upstream(instance, 1)
++        root = dg.execute_job(dg.reconstructable(derived_job), instance, raise_on_error=False)
++        assert not root.success
++
++        assert _retry(instance, derived_job, root.run_id).success
++        _check(instance, derived, seen=1, version="1", status=StaleStatus.FRESH)
++
++
++def test_rerun_step_that_loads_upstream_itself_records_current_version():
++    with dg.instance_for_test() as instance:
++        _materialize_upstream(instance, 1)
++        root = dg.execute_job(dg.reconstructable(single_job), instance, raise_on_error=False)
++        assert not root.success
++        _materialize_upstream(instance, 2)
++
++        assert _retry(instance, single_job, root.run_id).success
++        _check(instance, single, seen=2, version="2", status=StaleStatus.FRESH)
